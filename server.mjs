@@ -49,9 +49,23 @@ app.use(express.json({ limit: '1mb' }));
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const OPENAI_KEY = process.env.OPENAI_API_KEY || '';
 const GOOGLE_KEY = process.env.GOOGLE_PLACES_API_KEY || '';
-const JWT_SECRET = process.env.JWT_SECRET || 'change-me';
+const JWT_SECRET = process.env.JWT_SECRET || '';
 const APPLE_TEAM_ID = process.env.APPLE_TEAM_ID || '';
 const APPLE_BUNDLE_ID = process.env.APPLE_BUNDLE_ID || 'com.budgetaround.app';
+// Comma-separated list of accepted Google OAuth client IDs (iOS/web).
+const GOOGLE_CLIENT_IDS = (process.env.GOOGLE_CLIENT_ID || '')
+  .split(',').map((v) => v.trim()).filter(Boolean);
+
+// Fail closed: never sign tokens with a guessable/default secret. The previous
+// hardcoded fallback was public in this repo, so anyone could forge JWTs if
+// JWT_SECRET was unset in production.
+if (!JWT_SECRET || JWT_SECRET.length < 32) {
+  console.error('❌ JWT_SECRET must be set to a random value of at least 32 characters (generate: openssl rand -hex 32). Refusing to start.');
+  process.exit(1);
+}
+if (GOOGLE_CLIENT_IDS.length === 0) {
+  console.warn('⚠️  GOOGLE_CLIENT_ID not set — Google sign-in (/auth/google) will be rejected');
+}
 
 // ─── Response Cache ───────────────────────────────────────────
 // Caches OpenAI and Places responses to cut API costs by 50-80%.
@@ -123,7 +137,6 @@ function pruneCache() {
 
 if (!OPENAI_KEY) console.warn('⚠️  OPENAI_API_KEY not set — /api/openai will fail');
 if (!GOOGLE_KEY) console.warn('⚠️  GOOGLE_PLACES_API_KEY not set — /api/places will fail');
-if (JWT_SECRET === 'change-me') console.warn('⚠️  JWT_SECRET is default — change in production');
 
 // ─── Rate Limiting ───────────────────────────────────────────
 
@@ -185,8 +198,22 @@ async function verifyGoogleToken(idToken) {
     if (!response.ok) throw new Error('Invalid Google token');
     const payload = await response.json();
 
-    if (payload.aud !== APPLE_BUNDLE_ID && payload.aud !== 'com.budgetaround.app') {
-      // In production, verify against your Google client ID
+    // Fail closed: without a configured client ID we cannot tell tokens
+    // issued to this app from tokens issued to any other Google app.
+    if (GOOGLE_CLIENT_IDS.length === 0) {
+      throw new Error('Google sign-in is not configured on this server (GOOGLE_CLIENT_ID unset)');
+    }
+    if (!GOOGLE_CLIENT_IDS.includes(payload.aud)) {
+      throw new Error('Invalid Google token audience');
+    }
+    if (payload.iss !== 'accounts.google.com' && payload.iss !== 'https://accounts.google.com') {
+      throw new Error('Invalid Google token issuer');
+    }
+    if (!payload.exp || Number(payload.exp) * 1000 <= Date.now()) {
+      throw new Error('Google token expired');
+    }
+    if (!payload.sub) {
+      throw new Error('Google token missing subject');
     }
 
     return {
